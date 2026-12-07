@@ -1,0 +1,17 @@
+MINI HOSTINGER — arquivos que vão para a VM
+============================================
+
+  instalar.sh        instalador do servidor (rode uma vez:  sudo bash instalar.sh)
+  mh                 comando de gerenciamento de clientes (o instalador copia para /usr/local/sbin/mh)
+  painel/index.php   painel web do provedor (o instalador copia para /var/www/mini-hostinger/)
+  demo.sh            roteiro da demonstração ao vivo (bash demo.sh oficina oficina.test)
+
+Depois de instalado:
+
+  sudo mh criar padaria padaria.test --wordpress
+  sudo mh testar padaria
+  sudo mh listar
+  sudo mh status
+  sudo mh ajuda
+
+Instruções completas: LEIA-ME.md e o relatório técnico, na pasta principal do projeto.

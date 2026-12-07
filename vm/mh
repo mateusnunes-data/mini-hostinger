@@ -1,0 +1,970 @@
+#!/usr/bin/env bash
+# =============================================================================
+#   mh — Mini Hostinger: gerenciador de clientes de hospedagem
+#   Trabalho final de CIN8024 (UFSC, 2026.2)
+#
+#   Com UM comando, cada cliente de hospedagem recebe:
+#     • usuário Linux próprio (isolamento de arquivos) e acesso SFTP com chroot
+#     • site no nginx (HTTP → HTTPS) com certificado da CA do Mini Hostinger
+#     • pool PHP-FPM exclusivo, rodando como o próprio usuário do cliente
+#     • banco MariaDB exclusivo (o usuário só enxerga o próprio banco)
+#     • zona DNS no BIND9 (A, www, mail, MX e SPF)
+#     • e-mail contato@dominio (Postfix → Maildir → Dovecot IMAP/POP3)
+#     • opcional: WordPress em português já instalado
+#
+#   Uso:  sudo mh ajuda
+# =============================================================================
+set -Eeuo pipefail
+export LC_ALL=C.UTF-8 TZ=${TZ:-America/Sao_Paulo}
+umask 022
+
+MH_ETC=/etc/mini-hostinger
+MH_LOG=/var/log/mini-hostinger.log
+
+VERDE=$'\e[32m'; VERMELHO=$'\e[31m'; AMARELO=$'\e[33m'; CIANO=$'\e[36m'
+CINZA=$'\e[90m'; NEGRITO=$'\e[1m'; RESET=$'\e[0m'
+titulo()  { printf '\n%s%s%s\n' "$NEGRITO$CIANO" "$*" "$RESET"; }
+passo()   { printf '\n  %s[%s]%s %s%s%s\n' "$CIANO" "$1" "$RESET" "$NEGRITO" "$2" "$RESET"; }
+detalhe() { printf '      %s%s%s\n' "$CINZA" "$*" "$RESET"; }
+ok()      { printf '  %s✔%s %s\n' "$VERDE" "$RESET" "$*"; }
+aviso()   { printf '  %s!%s %s\n' "$AMARELO" "$RESET" "$*"; }
+erro()    { printf '  %s✘ %s%s\n' "$VERMELHO" "$*" "$RESET" >&2; }
+falha()   { erro "$*"; exit 1; }
+linha()   { printf '  %s\n' "────────────────────────────────────────────────────────────────────"; }
+
+if [[ $EUID -ne 0 ]]; then
+    echo "O mh precisa de root. Use:  sudo mh ${*:-ajuda}" >&2
+    exit 1
+fi
+if [[ ! -f $MH_ETC/mh.conf ]]; then
+    echo "O Mini Hostinger ainda não foi instalado. Rode antes:  sudo bash instalar.sh" >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$MH_ETC/mh.conf"
+
+CRIANDO=""
+trap 'erro "Falhou na linha $LINENO: $BASH_COMMAND  (detalhes em $MH_LOG)"; if [[ -n $CRIANDO ]]; then erro "Para desfazer a criação parcial:  sudo mh remover $CRIANDO --sim"; fi' ERR
+printf '[%s] mh %s\n' "$(date '+%F %T')" "$*" >> "$MH_LOG"
+
+# ----------------------------------------------------------------------------- caminhos
+CA_CRT=$MH_ETC/ca/ca.crt
+CA_KEY=$MH_ETC/ca/ca.key
+SSL_DIR=$MH_ETC/ssl
+CLI_DIR=$MH_ETC/clientes
+LISTA_PUBLICA=/var/lib/mini-hostinger/clientes.csv
+ZONAS_DIR=/etc/bind/mini-hostinger
+BACKUP_DIR=/var/backups/mini-hostinger
+WP_TAR=/var/cache/mini-hostinger/wordpress.tar.gz
+POOL_DIR=/etc/php/$MH_PHP/fpm/pool.d
+NGX_AV=/etc/nginx/sites-available
+NGX_EN=/etc/nginx/sites-enabled
+MYSQL_BIN=$(command -v mariadb || command -v mysql || true)
+MYSQLDUMP_BIN=$(command -v mariadb-dump || command -v mysqldump || true)
+DB_TIPO=$(postconf -h default_database_type 2>/dev/null || echo hash)
+RESERVADOS=" root admin administrador www www-data html mail email postfix postmaster dovecot dovenull bind named dns mysql mariadb sys test daemon bin nobody ubuntu debian sshd ftp sftp backup proxy list news irc games man lp uucp sync syslog messagebus systemd painel suporte minihost localhost "
+
+# ============================================================================= utilitários
+recarregar() { systemctl reload "$1" >/dev/null 2>&1 || systemctl restart "$1"; }
+l6()         { if [[ ${MH_IPV6:-0} == 1 ]]; then printf '    listen [::]:%s;' "$1"; fi; }
+gerar_salt() { openssl rand -base64 48 | tr -d '\n=+/'; }
+
+# senha fácil de ditar/digitar: Xk7p-Qm3z-Ty8w (sem 0/O, 1/l/I)
+gerar_senha() {
+    local bruto s
+    while :; do
+        bruto=$(openssl rand -base64 48 | tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789')
+        s="${bruto:0:4}-${bruto:4:4}-${bruto:8:4}"
+        if [[ ${#bruto} -ge 12 && $s =~ [[:upper:]] && $s =~ [[:lower:]] && $s =~ [[:digit:]] ]]; then
+            printf '%s\n' "$s"
+            return 0
+        fi
+    done
+}
+
+esperar_socket() {
+    local i
+    for i in $(seq 1 40); do
+        if [[ -S $1 ]]; then return 0; fi
+        sleep 0.25
+    done
+    return 1
+}
+
+validar_nome() {
+    local n=${1:-} re='^[a-z][a-z0-9]{2,15}$'
+    [[ $n =~ $re ]] || falha "Nome inválido: '$n'. Use de 3 a 16 letras minúsculas/números, começando por letra (ex.: padaria)."
+    [[ $RESERVADOS != *" $n "* ]] || falha "O nome '$n' é reservado pelo sistema. Escolha outro."
+}
+
+validar_dominio() {
+    local d=${1:-} re='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
+    [[ $d =~ $re ]] || falha "Domínio inválido: '$d' (exemplo válido: padaria.test)."
+    [[ $d != www.* ]] || falha "Informe o domínio sem 'www.' — o www é criado automaticamente."
+    [[ $d != "$MH_DOMINIO" && $d != *".$MH_DOMINIO" ]] || falha "Esse domínio pertence ao próprio provedor ($MH_DOMINIO)."
+    if [[ $d != *.test ]]; then
+        aviso "Domínio fora de .test: a CA do laboratório só vale para *.test (o navegador vai alertar)."
+    fi
+}
+
+carregar_cliente() {
+    local nome=${1:-} re='^[a-z][a-z0-9]{2,15}$'
+    [[ -n $nome ]] || falha "Informe o nome do cliente (veja: sudo mh listar)."
+    nome=${nome,,}
+    [[ $nome =~ $re && -f $CLI_DIR/$nome.conf ]] || falha "Cliente '$nome' não encontrado (veja: sudo mh listar)."
+    # shellcheck source=/dev/null
+    . "$CLI_DIR/$nome.conf"
+}
+
+verificar_disponivel() {
+    local nome=$1 dominio=$2 f
+    if [[ -f $CLI_DIR/$nome.conf ]];       then falha "O cliente '$nome' já existe (veja: sudo mh info $nome)."; fi
+    if id "$nome" >/dev/null 2>&1;          then falha "Já existe um usuário Linux chamado '$nome'. Escolha outro nome."; fi
+    if getent group "$nome" >/dev/null;     then falha "Já existe um grupo Linux chamado '$nome'. Escolha outro nome."; fi
+    if [[ -e /home/$nome ]];                then falha "O diretório /home/$nome já existe. Escolha outro nome."; fi
+    if [[ -z $MYSQL_BIN ]];                 then falha "Cliente do banco (mariadb/mysql) não encontrado."; fi
+    if [[ -n $("$MYSQL_BIN" -N -e "SHOW DATABASES LIKE '$nome'") ]]; then
+        falha "Já existe um banco de dados '$nome'."
+    fi
+    if [[ -n $("$MYSQL_BIN" -N -e "SELECT User FROM mysql.user WHERE User = '$nome'") ]]; then
+        falha "Já existe um usuário de banco '$nome'."
+    fi
+    for f in "$CLI_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        if grep -q "^DOMINIO=\"$dominio\"\$" "$f"; then falha "O domínio $dominio já pertence a outro cliente."; fi
+    done
+    if [[ -e $NGX_AV/mh-$dominio.conf || -e $ZONAS_DIR/db.$dominio ]]; then
+        falha "Já existe configuração para $dominio no servidor."
+    fi
+}
+
+# ============================================================================= registro de clientes
+salvar_cliente() {   # nome dominio senha senha_db wordpress senha_wp
+    umask 077
+    cat > "$CLI_DIR/$1.conf" <<EOF
+# Cliente do Mini Hostinger — contém senhas (somente root pode ler)
+NOME="$1"
+DOMINIO="$2"
+SENHA="$3"
+DB_SENHA="$4"
+WORDPRESS="$5"
+WP_SENHA="$6"
+CRIADO_EM="$(date '+%d/%m/%Y %H:%M')"
+EOF
+    umask 022
+    chmod 600 "$CLI_DIR/$1.conf"
+    atualizar_lista_publica
+}
+
+# lista sem senhas, lida pelo painel web
+atualizar_lista_publica() {
+    local f tmp
+    tmp=$(mktemp)
+    echo "nome;dominio;wordpress;criado_em" > "$tmp"
+    for f in "$CLI_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        # shellcheck source=/dev/null
+        ( . "$f"; printf '%s;%s;%s;%s\n' "$NOME" "$DOMINIO" "$WORDPRESS" "$CRIADO_EM" ) >> "$tmp"
+    done
+    install -m 644 "$tmp" "$LISTA_PUBLICA"
+    rm -f "$tmp"
+}
+
+# ============================================================================= peças de cada cliente
+criar_usuario() {   # nome dominio senha
+    local nome=$1 home=/home/$1
+    useradd --no-create-home --home-dir "$home" --shell /usr/sbin/nologin \
+            --user-group --groups mh-clientes --comment "Cliente Mini Hostinger ($2)" "$nome"
+    printf '%s:%s\n' "$nome" "$3" | chpasswd
+    # o chroot do SFTP exige que a "raiz" do cliente pertença ao root
+    install -d -m 755  -o root  -g root     "$home"
+    # site: dono = cliente; grupo = www-data (nginx lê); setgid mantém o grupo nos arquivos novos
+    install -d -m 2750 -o "$nome" -g www-data "$home/public_html"
+    install -d -m 700  -o "$nome" -g "$nome"  "$home/tmp" "$home/Maildir" \
+                                              "$home/Maildir/cur" "$home/Maildir/new" "$home/Maildir/tmp"
+    detalhe "useradd $nome (grupo mh-clientes, shell /usr/sbin/nologin)"
+    detalhe "$home/  public_html/ (2750 $nome:www-data)  tmp/  Maildir/"
+}
+
+criar_banco() {   # nome senha_db
+    "$MYSQL_BIN" <<SQL
+CREATE DATABASE \`$1\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER '$1'@'localhost' IDENTIFIED BY '$2';
+GRANT ALL PRIVILEGES ON \`$1\`.* TO '$1'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+    detalhe "CREATE DATABASE $1; CREATE USER '$1'@'localhost'; GRANT ALL ON $1.* (somente o próprio banco)"
+}
+
+baixar_wordpress() {
+    local url
+    if [[ -s $WP_TAR && -z $(find "$WP_TAR" -mtime +7 2>/dev/null) ]]; then
+        detalhe "usando cópia local: $WP_TAR"
+        return 0
+    fi
+    install -d -m 755 "$(dirname "$WP_TAR")"
+    for url in https://br.wordpress.org/latest-pt_BR.tar.gz https://wordpress.org/latest.tar.gz; do
+        if curl -fsSL --max-time 300 -o "$WP_TAR.tmp" "$url" 2>>"$MH_LOG" && tar -tzf "$WP_TAR.tmp" >/dev/null 2>&1; then
+            mv -f "$WP_TAR.tmp" "$WP_TAR"
+            detalhe "baixado de $url"
+            return 0
+        fi
+    done
+    rm -f "$WP_TAR.tmp"
+    falha "Não consegui baixar o WordPress. A VM tem acesso à Internet? (teste: curl -I https://wordpress.org)"
+}
+
+gerar_wp_config() {   # nome senha_db
+    cat <<EOF
+<?php
+/**
+ * wp-config.php gerado automaticamente pelo Mini Hostinger em $(date '+%d/%m/%Y %H:%M')
+ * Cliente: $1 — banco exclusivo "$1" (MariaDB, somente localhost)
+ */
+define( 'DB_NAME',     '$1' );
+define( 'DB_USER',     '$1' );
+define( 'DB_PASSWORD', '$2' );
+define( 'DB_HOST',     'localhost' );
+define( 'DB_CHARSET',  'utf8mb4' );
+define( 'DB_COLLATE',  '' );
+
+/* chaves e salts únicos, gerados com openssl rand */
+define( 'AUTH_KEY',         '$(gerar_salt)' );
+define( 'SECURE_AUTH_KEY',  '$(gerar_salt)' );
+define( 'LOGGED_IN_KEY',    '$(gerar_salt)' );
+define( 'NONCE_KEY',        '$(gerar_salt)' );
+define( 'AUTH_SALT',        '$(gerar_salt)' );
+define( 'SECURE_AUTH_SALT', '$(gerar_salt)' );
+define( 'LOGGED_IN_SALT',   '$(gerar_salt)' );
+define( 'NONCE_SALT',       '$(gerar_salt)' );
+
+\$table_prefix = 'wp_';
+
+define( 'WP_DEBUG', false );
+define( 'FS_METHOD', 'direct' );              // o PHP roda como o próprio cliente
+define( 'WP_TEMP_DIR', '/home/$1/tmp/' );     // temporários dentro do open_basedir
+
+if ( ! defined( 'ABSPATH' ) ) {
+	define( 'ABSPATH', __DIR__ . '/' );
+}
+require_once ABSPATH . 'wp-settings.php';
+EOF
+}
+
+instalar_arquivos_wordpress() {   # nome senha_db
+    local pub=/home/$1/public_html
+    baixar_wordpress
+    tar -xzf "$WP_TAR" -C "$pub" --strip-components=1 --no-same-owner
+    gerar_wp_config "$1" "$2" > "$pub/wp-config.php"
+    detalhe "WordPress extraído em $pub e wp-config.php gerado (permissão 600)"
+}
+
+criar_paginas_padrao() {   # nome dominio senha_db wordpress
+    local nome=$1 dominio=$2 pub=/home/$1/public_html
+    if [[ $4 != 1 ]]; then
+        cat > "$pub/index.html" <<EOF
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$dominio — hospedado na Mini Hostinger</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: linear-gradient(135deg, #0f766e, #134e4a); color: #0f172a; }
+  .cartao { background: #fff; border-radius: 16px; padding: 40px 48px; max-width: 560px;
+            box-shadow: 0 20px 50px rgba(0,0,0,.25); }
+  h1 { margin: 0 0 8px; font-size: 30px; }
+  .selo { display: inline-block; background: #ccfbf1; color: #115e59; border-radius: 999px;
+          padding: 4px 12px; font-size: 13px; font-weight: 600; margin-bottom: 16px; }
+  p { line-height: 1.55; color: #334155; }
+  code { background: #f1f5f9; padding: 2px 6px; border-radius: 6px; }
+  a { color: #0f766e; }
+</style>
+</head>
+<body>
+  <main class="cartao">
+    <span class="selo">🔒 HTTPS ativo</span>
+    <h1>$dominio</h1>
+    <p>Este site está hospedado na <strong>Mini Hostinger</strong>.</p>
+    <p>Para publicar o seu site, envie os arquivos por <strong>SFTP</strong>
+       (usuário <code>$nome</code>, porta 22) para a pasta <code>/public_html</code>.</p>
+    <p><a href="/teste.php">Ver diagnóstico da hospedagem (PHP + banco)</a></p>
+  </main>
+</body>
+</html>
+EOF
+    fi
+
+    cat > "$pub/teste.php" <<'EOF'
+<?php
+// Página de diagnóstico gerada pelo Mini Hostinger
+$usuario = function_exists('posix_geteuid') ? (posix_getpwuid(posix_geteuid())['name'] ?? '?') : get_current_user();
+$base    = (string) ini_get('open_basedir');
+$isolado = (@file_get_contents('/etc/passwd') === false) ? 'bloqueado' : 'LIBERADO';
+$banco   = 'erro';
+$versao  = '';
+try {
+    mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+    $db = new mysqli('localhost', '__NOME__', '__SENHA_DB__', '__NOME__');
+    $versao = $db->server_info;
+    $banco = 'ok';
+    $db->close();
+} catch (Throwable $e) {
+    $banco = 'erro: ' . $e->getMessage();
+}
+$h = fn($s) => htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8');
+header('Content-Type: text/html; charset=utf-8');
+?><!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diagnóstico — __DOMINIO__</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f8fafc;
+         color: #0f172a; margin: 0; padding: 40px 16px; }
+  main { max-width: 760px; margin: 0 auto; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden;
+          box-shadow: 0 2px 10px rgba(15,23,42,.08); }
+  th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+  th { width: 34%; color: #475569; font-weight: 600; }
+  .ok { color: #15803d; font-weight: 600; } .ruim { color: #b91c1c; font-weight: 600; }
+</style>
+</head>
+<body>
+<!-- mh: usuario-php: <?= $h($usuario) ?>; open-basedir: <?= $isolado ?>; banco: <?= $banco === 'ok' ? 'ok' : 'erro' ?>; -->
+<main>
+  <h1>Diagnóstico da hospedagem</h1>
+  <p><strong>__DOMINIO__</strong> — Mini Hostinger</p>
+  <table>
+    <tr><th>Versão do PHP</th><td><?= PHP_VERSION ?> (<?= PHP_SAPI ?>)</td></tr>
+    <tr><th>Usuário do processo PHP</th><td class="ok"><?= $h($usuario) ?></td></tr>
+    <tr><th>open_basedir</th><td><?= $h($base) ?></td></tr>
+    <tr><th>Tentativa de ler /etc/passwd</th>
+        <td class="<?= $isolado === 'bloqueado' ? 'ok' : 'ruim' ?>"><?= $isolado ?></td></tr>
+    <tr><th>Banco de dados</th>
+        <td class="<?= $banco === 'ok' ? 'ok' : 'ruim' ?>"><?= $banco === 'ok' ? 'conectado — ' . $h($versao) : $h($banco) ?></td></tr>
+    <tr><th>HTTPS</th><td><?= !empty($_SERVER['HTTPS']) ? 'sim — ' . $h($_SERVER['SSL_PROTOCOL'] ?? 'TLS') : 'não' ?></td></tr>
+    <tr><th>Servidor web</th><td><?= $h($_SERVER['SERVER_SOFTWARE'] ?? '') ?></td></tr>
+  </table>
+</main>
+</body>
+</html>
+EOF
+    sed -i -e "s/__NOME__/$nome/g" -e "s/__SENHA_DB__/$3/g" -e "s/__DOMINIO__/$dominio/g" "$pub/teste.php"
+    if [[ $4 != 1 ]]; then
+        detalhe "$pub/index.html (página inicial) e $pub/teste.php (diagnóstico)"
+    else
+        detalhe "$pub/teste.php (diagnóstico)"
+    fi
+}
+
+ajustar_permissoes() {   # nome
+    local pub=/home/$1/public_html f
+    chown -R "$1:www-data" "$pub"
+    find "$pub" -type d -exec chmod 2750 {} +
+    find "$pub" -type f -exec chmod 640 {} +
+    # arquivos com senha: só o dono (o PHP do cliente) lê — nem o nginx
+    for f in wp-config.php teste.php; do
+        if [[ -f $pub/$f ]]; then chmod 600 "$pub/$f"; fi
+    done
+}
+
+criar_pool_php() {   # nome
+    local nome=$1 arq=$POOL_DIR/mh-$1.conf
+    cat > "$arq" <<EOF
+; Mini Hostinger — pool PHP-FPM do cliente $nome
+; os processos PHP deste site rodam como o usuário "$nome" (isolamento entre clientes)
+[$nome]
+user = $nome
+group = $nome
+listen = /run/php/mh-$nome.sock
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 5
+pm.process_idle_timeout = 30s
+pm.max_requests = 500
+chdir = /
+php_admin_value[open_basedir] = /home/$nome/public_html/:/home/$nome/tmp/
+php_admin_value[upload_tmp_dir] = /home/$nome/tmp
+php_admin_value[sys_temp_dir] = /home/$nome/tmp
+php_admin_value[session.save_path] = /home/$nome/tmp
+php_admin_value[upload_max_filesize] = 64M
+php_admin_value[post_max_size] = 64M
+php_admin_value[memory_limit] = 256M
+php_admin_value[disable_functions] = exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec
+php_admin_flag[allow_url_include] = off
+EOF
+    if ! "php-fpm$MH_PHP" -t >>"$MH_LOG" 2>&1; then
+        rm -f "$arq"
+        falha "Configuração do PHP-FPM inválida (veja $MH_LOG)."
+    fi
+    recarregar "$MH_PHP_SVC"
+    esperar_socket "/run/php/mh-$nome.sock" || aviso "O socket /run/php/mh-$nome.sock ainda não apareceu."
+    detalhe "$arq  →  socket /run/php/mh-$nome.sock (open_basedir + disable_functions)"
+}
+
+emitir_certificado() {   # dominio [nomes alternativos...]
+    local dominio=$1 san n tmp
+    shift
+    san="DNS:$dominio"
+    for n in "$@"; do san+=",DNS:$n"; done
+    tmp=$(mktemp -d)
+    openssl req -new -nodes -newkey rsa:2048 -subj "/CN=$dominio" \
+        -keyout "$SSL_DIR/$dominio.key" -out "$tmp/pedido.csr" >>"$MH_LOG" 2>&1
+    cat > "$tmp/ext.cnf" <<EOF
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature, keyEncipherment
+extendedKeyUsage       = serverAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid
+subjectAltName         = $san
+EOF
+    openssl x509 -req -in "$tmp/pedido.csr" -CA "$CA_CRT" -CAkey "$CA_KEY" \
+        -set_serial "0x$(openssl rand -hex 16)" -days 397 -sha256 \
+        -extfile "$tmp/ext.cnf" -out "$SSL_DIR/$dominio.crt" >>"$MH_LOG" 2>&1
+    chmod 600 "$SSL_DIR/$dominio.key"
+    chmod 644 "$SSL_DIR/$dominio.crt"
+    rm -rf "$tmp"
+    detalhe "$SSL_DIR/$dominio.crt  (válido para: ${san//DNS:/})"
+}
+
+criar_vhost() {   # nome dominio
+    local nome=$1 dominio=$2 arq=$NGX_AV/mh-$2.conf
+    cat > "$arq" <<EOF
+# Mini Hostinger — site do cliente $nome ($dominio)
+server {
+    listen 80;
+$(l6 80)
+    server_name $dominio www.$dominio;
+    # todo acesso HTTP é redirecionado para HTTPS
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+$(l6 "443 ssl")
+    server_name $dominio www.$dominio;
+
+    ssl_certificate     $SSL_DIR/$dominio.crt;
+    ssl_certificate_key $SSL_DIR/$dominio.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+
+    root  /home/$nome/public_html;
+    index index.php index.html index.htm;
+
+    access_log /var/log/nginx/$dominio.access.log;
+    error_log  /var/log/nginx/$dominio.error.log;
+
+    client_max_body_size 64M;
+
+    # arquivos ocultos (.git, .env, .htaccess...) nunca são servidos
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$args;
+    }
+
+    # PHP executado pelo pool exclusivo do cliente (processos do usuário $nome)
+    location ~ \.php\$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_param SSL_PROTOCOL \$ssl_protocol;
+        fastcgi_pass unix:/run/php/mh-$nome.sock;
+    }
+}
+EOF
+    ln -sf "$arq" "$NGX_EN/mh-$dominio.conf"
+    if ! nginx -t >>"$MH_LOG" 2>&1; then
+        rm -f "$NGX_EN/mh-$dominio.conf" "$arq"
+        falha "nginx -t recusou a configuração do site (veja $MH_LOG)."
+    fi
+    recarregar nginx
+    detalhe "$arq  (nginx -t OK, recarregado sem derrubar os outros sites)"
+}
+
+remover_zona_conf() { local re=${1//./\\.}; sed -i "/zone \"${re}\"/d" "$ZONAS_DIR/zonas.conf"; }
+
+criar_zona() {   # dominio [registros extras...]
+    local dominio=$1 arq registro
+    shift
+    arq=$ZONAS_DIR/db.$dominio
+    {
+        printf '; Zona DNS de %s — gerada pelo Mini Hostinger em %s\n' "$dominio" "$(date '+%d/%m/%Y %H:%M')"
+        cat <<EOF
+\$TTL 3600
+@       IN  SOA  ns1.$MH_DOMINIO. hostmaster.$MH_DOMINIO. (
+                 $(date +%Y%m%d)01 ; serial
+                 3600       ; refresh
+                 900        ; retry
+                 604800     ; expire
+                 300 )      ; TTL negativo
+        IN  NS   ns1.$MH_DOMINIO.
+        IN  A    $MH_IP
+        IN  MX   10 mail.$dominio.
+        IN  TXT  "v=spf1 a mx -all"
+www     IN  A    $MH_IP
+mail    IN  A    $MH_IP
+EOF
+        for registro in "$@"; do printf '%s\n' "$registro"; done
+    } > "$arq"
+    chown root:bind "$arq"
+    chmod 644 "$arq"
+    if ! named-checkzone "$dominio" "$arq" >>"$MH_LOG" 2>&1; then
+        rm -f "$arq"
+        falha "Zona DNS de $dominio inválida (veja $MH_LOG)."
+    fi
+    if ! grep -q "zone \"$dominio\"" "$ZONAS_DIR/zonas.conf"; then
+        printf 'zone "%s" { type master; file "%s"; notify no; };\n' "$dominio" "$arq" >> "$ZONAS_DIR/zonas.conf"
+    fi
+    if ! named-checkconf >>"$MH_LOG" 2>&1; then
+        remover_zona_conf "$dominio"
+        falha "named-checkconf recusou a configuração (veja $MH_LOG)."
+    fi
+    recarregar "$MH_DNS_SVC"
+    detalhe "$arq  (named-checkzone OK)  →  A $MH_IP · www · mail · MX · SPF"
+}
+
+remover_zona() {   # dominio
+    remover_zona_conf "$1"
+    rm -f "$ZONAS_DIR/db.$1"
+    if named-checkconf >>"$MH_LOG" 2>&1; then recarregar "$MH_DNS_SVC"; fi
+}
+
+adicionar_email() {   # nome dominio
+    printf '%s OK\n' "$2" >> /etc/postfix/mh_dominios
+    printf '# cliente %s\ncontato@%s %s@localhost\n@%s %s@localhost\n' "$1" "$2" "$1" "$2" "$1" >> /etc/postfix/mh_virtual
+    postmap "$DB_TIPO:/etc/postfix/mh_dominios"
+    postmap "$DB_TIPO:/etc/postfix/mh_virtual"
+    recarregar postfix
+    detalhe "/etc/postfix/mh_virtual: contato@$2 e *@$2  →  usuário $1  →  /home/$1/Maildir"
+}
+
+remover_email() {   # nome dominio
+    local re=${2//./\\.}
+    sed -i "/^${re}[[:space:]]/d" /etc/postfix/mh_dominios
+    sed -i "/^# cliente ${1}\$/d; /@${re}[[:space:]]/d" /etc/postfix/mh_virtual
+    postmap "$DB_TIPO:/etc/postfix/mh_dominios"
+    postmap "$DB_TIPO:/etc/postfix/mh_virtual"
+    recarregar postfix
+}
+
+instalar_wordpress_auto() {   # nome dominio senha_wp
+    local codigo siteurl
+    codigo=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 180 \
+        --resolve "$2:443:127.0.0.1" --cacert "$CA_CRT" \
+        --data-urlencode "weblog_title=${1^} - Mini Hostinger" \
+        --data-urlencode "user_name=$1" \
+        --data-urlencode "admin_password=$3" \
+        --data-urlencode "admin_password2=$3" \
+        --data-urlencode "pw_weak=1" \
+        --data-urlencode "admin_email=contato@$2" \
+        --data-urlencode "blog_public=0" \
+        "https://$2/wp-admin/install.php?step=2" 2>>"$MH_LOG") || codigo="erro"
+    siteurl=$("$MYSQL_BIN" -N -e "SELECT option_value FROM \`$1\`.wp_options WHERE option_name = 'siteurl'" 2>/dev/null || true)
+    if [[ -n $siteurl ]]; then
+        detalhe "POST https://$2/wp-admin/install.php?step=2 (pelo próprio nginx + PHP-FPM + MariaDB)"
+        ok "WordPress instalado: $siteurl  (administração: $siteurl/wp-admin)"
+    else
+        aviso "A instalação automática não terminou (HTTP $codigo). Conclua pelo navegador em https://$2"
+    fi
+}
+
+enviar_boas_vindas() {   # nome dominio
+    /usr/sbin/sendmail -t -f "suporte@$MH_DOMINIO" <<EOF
+From: Mini Hostinger <suporte@$MH_DOMINIO>
+To: contato@$2
+Subject: Bem-vindo a Mini Hostinger - $2
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Olá, $1!
+
+Sua hospedagem $2 está pronta:
+
+  Site ...........: https://$2
+  Arquivos (SFTP) : usuário $1, porta 22, pasta /public_html
+  E-mail .........: contato@$2 — IMAP (143/993) ou POP3 (110/995), login $1
+  Banco de dados .: MariaDB, banco "$1", usuário "$1" (somente localhost)
+
+Qualquer dúvida é só responder esta mensagem.
+Equipe Mini Hostinger
+EOF
+}
+
+mostrar_resumo() {   # nome
+    carregar_cliente "$1"
+    local vm=${MH_FQDN:-$MH_IP}
+    echo
+    linha
+    printf '  %sCliente %s — %s%s   (criado em %s)\n' "$NEGRITO" "$NOME" "$DOMINIO" "$RESET" "$CRIADO_EM"
+    linha
+    printf '  %-11s %s\n' "Site:"      "https://$DOMINIO   (http:// redireciona para https://)"
+    if [[ $WORDPRESS == 1 ]]; then
+        printf '  %-11s %s\n' "WordPress:" "https://$DOMINIO/wp-admin   usuário: $NOME   senha: $WP_SENHA"
+    fi
+    printf '  %-11s %s\n' "Teste PHP:" "https://$DOMINIO/teste.php"
+    printf '  %-11s %s\n' "SFTP:"      "sftp $NOME@$vm   senha: $SENHA   (cai direto em /public_html)"
+    printf '  %-11s %s\n' "E-mail:"    "contato@$DOMINIO  — login IMAP/POP3: $NOME / $SENHA"
+    printf '  %-11s %s\n' "Banco:"     "banco $NOME · usuário $NOME · senha $DB_SENHA (somente localhost)"
+    printf '  %-11s %s\n' "DNS:"       "$DOMINIO, www e mail → $MH_IP · MX 10 mail.$DOMINIO"
+    linha
+    echo "  Para abrir no navegador do Windows (PowerShell como Administrador):"
+    printf '    Add-Content -Path "$env:windir\\System32\\drivers\\etc\\hosts" -Value "`r`n%s %s www.%s"\n' "$MH_IP" "$DOMINIO" "$DOMINIO"
+    echo "  (se o seu notebook enxerga a VM por outro IP, use o IP que aparece no 'ping' do nome da VM)"
+    linha
+}
+
+fazer_backup() {   # nome
+    local nome=$1 dest
+    dest=$BACKUP_DIR/$nome-$(date +%Y%m%d-%H%M%S)
+    install -d -m 700 "$dest"
+    if [[ -n $MYSQLDUMP_BIN ]] && "$MYSQLDUMP_BIN" --single-transaction "$nome" > "$dest/banco-$nome.sql" 2>>"$MH_LOG"; then
+        :
+    else
+        aviso "Não consegui exportar o banco de $nome (veja $MH_LOG)."
+    fi
+    if [[ -d /home/$nome ]] && ! tar -czf "$dest/arquivos-$nome.tar.gz" -C /home "$nome" 2>>"$MH_LOG"; then
+        aviso "O tar terminou com avisos (veja $MH_LOG)."
+    fi
+    if [[ -f $CLI_DIR/$nome.conf ]]; then cp -a "$CLI_DIR/$nome.conf" "$dest/"; fi
+    ok "Backup de $nome em $dest ($(du -sh "$dest" | cut -f1))"
+}
+
+# ============================================================================= comandos
+cmd_criar() {
+    local nome="" dominio="" wordpress=0 arg total
+    for arg in "$@"; do
+        case $arg in
+            --wordpress|--wp|-w) wordpress=1 ;;
+            -*) falha "Opção desconhecida: $arg" ;;
+            *)  if [[ -z $nome ]]; then nome=${arg,,}
+                elif [[ -z $dominio ]]; then dominio=${arg,,}
+                else falha "Argumento a mais: $arg"; fi ;;
+        esac
+    done
+    if [[ -z $nome || -z $dominio ]]; then
+        falha "Uso: sudo mh criar <nome> <dominio> [--wordpress]    (ex.: sudo mh criar padaria padaria.test --wordpress)"
+    fi
+    validar_nome "$nome"
+    validar_dominio "$dominio"
+    verificar_disponivel "$nome" "$dominio"
+
+    local senha senha_db senha_wp=""
+    senha=$(gerar_senha)
+    senha_db=$(gerar_senha)
+    if [[ $wordpress == 1 ]]; then senha_wp=$(gerar_senha); total=9; else total=8; fi
+
+    titulo "Mini Hostinger — criando o cliente '$nome' ($dominio)"
+    CRIANDO=$nome
+    salvar_cliente "$nome" "$dominio" "$senha" "$senha_db" "$wordpress" "$senha_wp"
+
+    passo "1/$total" "Usuário Linux e diretórios do cliente"
+    criar_usuario "$nome" "$dominio" "$senha"
+
+    passo "2/$total" "Banco de dados exclusivo (MariaDB)"
+    criar_banco "$nome" "$senha_db"
+
+    if [[ $wordpress == 1 ]]; then
+        passo "3/$total" "Arquivos do site: WordPress em português"
+        instalar_arquivos_wordpress "$nome" "$senha_db"
+    else
+        passo "3/$total" "Arquivos do site: página inicial padrão"
+    fi
+    criar_paginas_padrao "$nome" "$dominio" "$senha_db" "$wordpress"
+    ajustar_permissoes "$nome"
+
+    passo "4/$total" "PHP-FPM: pool exclusivo rodando como '$nome'"
+    criar_pool_php "$nome"
+
+    passo "5/$total" "Certificado HTTPS assinado pela CA do Mini Hostinger"
+    emitir_certificado "$dominio" "www.$dominio" "mail.$dominio"
+
+    passo "6/$total" "nginx: virtual host com HTTPS (HTTP redireciona)"
+    criar_vhost "$nome" "$dominio"
+
+    passo "7/$total" "DNS: zona $dominio no BIND9"
+    criar_zona "$dominio"
+
+    passo "8/$total" "E-mail: contato@$dominio (Postfix → Maildir → Dovecot)"
+    adicionar_email "$nome" "$dominio"
+
+    if [[ $wordpress == 1 ]]; then
+        passo "9/$total" "WordPress: instalação automática"
+        instalar_wordpress_auto "$nome" "$dominio" "$senha_wp"
+    fi
+
+    enviar_boas_vindas "$nome" "$dominio"
+    CRIANDO=""
+    echo
+    ok "${NEGRITO}Cliente '$nome' criado!${RESET} E-mail de boas-vindas enviado para contato@$dominio"
+    mostrar_resumo "$nome"
+    echo "  Próximo passo:  sudo mh testar $nome"
+}
+
+cmd_remover() {
+    local alvo="" sim=0 arg resp=""
+    for arg in "$@"; do
+        case $arg in
+            --sim|-y) sim=1 ;;
+            *) alvo=$arg ;;
+        esac
+    done
+    carregar_cliente "$alvo"
+    if [[ $sim != 1 ]]; then
+        read -r -p "  Remover $NOME ($DOMINIO) com site, banco, e-mails e DNS? Digite '$NOME' para confirmar: " resp || true
+        [[ $resp == "$NOME" ]] || falha "Cancelado — nada foi removido."
+    fi
+    titulo "Removendo o cliente '$NOME' ($DOMINIO)"
+    fazer_backup "$NOME"
+    rm -f "$NGX_EN/mh-$DOMINIO.conf" "$NGX_AV/mh-$DOMINIO.conf"
+    if nginx -t >>"$MH_LOG" 2>&1; then recarregar nginx; fi
+    ok "Site removido do nginx"
+    rm -f "$POOL_DIR/mh-$NOME.conf"
+    recarregar "$MH_PHP_SVC" || true
+    ok "Pool PHP-FPM removido"
+    if [[ -n $MYSQL_BIN ]]; then
+        "$MYSQL_BIN" -e "DROP DATABASE IF EXISTS \`$NOME\`; DROP USER IF EXISTS '$NOME'@'localhost';" || true
+    fi
+    ok "Banco e usuário do banco removidos"
+    remover_zona "$DOMINIO"
+    ok "Zona DNS removida"
+    remover_email "$NOME" "$DOMINIO"
+    ok "Domínio de e-mail removido do Postfix"
+    rm -f "$SSL_DIR/$DOMINIO.crt" "$SSL_DIR/$DOMINIO.key"
+    ok "Certificado removido"
+    pkill -KILL -u "$NOME" 2>/dev/null || true
+    if id "$NOME" >/dev/null 2>&1; then
+        userdel "$NOME" >>"$MH_LOG" 2>&1 || userdel -f "$NOME" >>"$MH_LOG" 2>&1 || true
+    fi
+    if [[ -n $NOME && $NOME != */* && -d /home/$NOME ]]; then rm -rf --one-file-system "/home/$NOME"; fi
+    rm -f "$CLI_DIR/$NOME.conf"
+    atualizar_lista_publica
+    ok "Usuário Linux e arquivos removidos"
+    echo
+    ok "${NEGRITO}Cliente '$NOME' removido.${RESET} O backup ficou em $BACKUP_DIR"
+}
+
+cmd_listar() {
+    titulo "Clientes do Mini Hostinger"
+    local f n=0
+    printf '  %s%-12s %-26s %-10s %-7s %-8s %-8s %s%s\n' "$NEGRITO" "CLIENTE" "DOMINIO" "TIPO" "DISCO" "BANCO" "E-MAILS" "CRIADO EM" "$RESET"
+    for f in "$CLI_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        (
+            # shellcheck source=/dev/null
+            . "$f"
+            disco=$(du -sh "/home/$NOME" 2>/dev/null | cut -f1 || true)
+            banco=$("$MYSQL_BIN" -N -e "SELECT CONCAT(ROUND(IFNULL(SUM(data_length + index_length), 0) / 1048576, 1), 'M') FROM information_schema.tables WHERE table_schema = '$NOME'" 2>/dev/null || echo '?')
+            emails=$(find "/home/$NOME/Maildir/new" "/home/$NOME/Maildir/cur" -type f 2>/dev/null | wc -l || true)
+            if [[ $WORDPRESS == 1 ]]; then tipo=WordPress; else tipo=HTML/PHP; fi
+            printf '  %-12s %-26s %-10s %-7s %-8s %-8s %s\n' "$NOME" "$DOMINIO" "$tipo" "${disco:-?}" "${banco:-?}" "${emails:-0}" "$CRIADO_EM"
+        )
+        n=$((n + 1))
+    done
+    if [[ $n == 0 ]]; then
+        echo "  (nenhum cliente ainda — crie um com: sudo mh criar padaria padaria.test --wordpress)"
+    fi
+    printf '\n  Total: %s cliente(s)\n' "$n"
+}
+
+cmd_status() {
+    titulo "Mini Hostinger — serviços (${MH_FQDN:-?} · IP $MH_IP)"
+    local item svc desc p end n
+    for item in "nginx|Servidor web nginx (HTTP/HTTPS)" \
+                "$MH_PHP_SVC|PHP-FPM $MH_PHP" \
+                "$MH_DB_SVC|Banco de dados ($MH_DB_SVC)" \
+                "postfix|E-mail: Postfix (SMTP)" \
+                "dovecot|E-mail: Dovecot (IMAP/POP3)" \
+                "$MH_DNS_SVC|DNS: BIND9 ($MH_DNS_SVC)" \
+                "$MH_SSH_SVC|Arquivos: OpenSSH (SSH/SFTP)"; do
+        svc=${item%%|*}
+        desc=${item#*|}
+        if systemctl is-active --quiet "$svc"; then
+            ok "$(printf '%-36s %s' "$desc" "ativo")"
+        else
+            erro "$(printf '%-36s %s' "$desc" "PARADO  →  sudo systemctl status $svc")"
+        fi
+    done
+    titulo "Portas TCP em escuta"
+    for item in "22|SSH/SFTP" "25|SMTP" "53|DNS" "80|HTTP" "110|POP3" "143|IMAP" "443|HTTPS" "993|IMAPS" "995|POP3S" "3306|MariaDB/MySQL"; do
+        p=${item%%|*}
+        desc=${item#*|}
+        end=$(ss -Htln "sport = :$p" 2>/dev/null | awk '{print $4}' | sort -u | paste -sd' ' - || true)
+        if [[ -n $end ]]; then
+            ok "$(printf '%-5s %-15s %s' "$p" "$desc" "$end")"
+        else
+            aviso "$(printf '%-5s %-15s %s' "$p" "$desc" "não está em escuta")"
+        fi
+    done
+    n=$(find "$CLI_DIR" -maxdepth 1 -name '*.conf' 2>/dev/null | wc -l || true)
+    titulo "Clientes: ${n:-0}   (detalhes: sudo mh listar)"
+}
+
+# ----------------------------------------------------------------------------- testes
+TOTAL=0
+FALHAS=0
+TOKEN=""
+checar() {
+    local desc=$1
+    shift
+    TOTAL=$((TOTAL + 1))
+    printf -- '--- teste: %s\n' "$desc" >> "$MH_LOG"
+    if "$@" >>"$MH_LOG" 2>&1; then
+        ok "$desc"
+    else
+        erro "$desc"
+        FALHAS=$((FALHAS + 1))
+    fi
+}
+https_get() { curl -fsS --max-time 20 --resolve "$DOMINIO:443:127.0.0.1" --cacert "$CA_CRT" "https://$DOMINIO$1"; }
+t_dns_a()   { local r; r=$(dig +short +time=2 +tries=1 @127.0.0.1 "$DOMINIO" A); echo "A: $r"; [[ $r == "$MH_IP" ]]; }
+t_dns_mx()  { local r; r=$(dig +short +time=2 +tries=1 @127.0.0.1 "$DOMINIO" MX); echo "MX: $r"; [[ $r == "10 mail.$DOMINIO." ]]; }
+t_redir()   {
+    local c
+    c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$DOMINIO:80:127.0.0.1" "http://$DOMINIO/")
+    echo "HTTP $c"
+    [[ $c == 301 ]]
+}
+t_https()        { https_get / > /dev/null; }
+t_php_usuario()  { local r; r=$(https_get /teste.php); [[ $r == *"usuario-php: $NOME;"* ]]; }
+t_php_isolado()  { local r; r=$(https_get /teste.php); [[ $r == *"open-basedir: bloqueado;"* ]]; }
+t_db_login()     { "$MYSQL_BIN" -h localhost -u "$NOME" --password="$DB_SENHA" -e "SELECT 'conectado' AS banco" "$NOME"; }
+t_db_isolado()   { ! "$MYSQL_BIN" -h localhost -u "$NOME" --password="$DB_SENHA" -e "SELECT COUNT(*) FROM mysql.user"; }
+t_sftp() {
+    local r donos
+    r=$(sshd -T -C "user=$NOME,host=localhost,addr=127.0.0.1" 2>&1)
+    grep -iE '^(chrootdirectory|forcecommand)' <<<"$r" || true
+    donos=$(stat -c '%U %a' "/home/$NOME")
+    echo "/home/$NOME: $donos"
+    [[ $r == *"forcecommand internal-sftp"* && $r != *"chrootdirectory none"* && $donos == "root 755" ]]
+}
+t_email_entrega() {
+    local i
+    TOKEN="mh-teste-$(date +%s)-$RANDOM"
+    printf 'From: Mini Hostinger <suporte@%s>\nTo: contato@%s\nSubject: %s\n\nMensagem de teste automatico (mh testar).\n' \
+        "$MH_DOMINIO" "$DOMINIO" "$TOKEN" | /usr/sbin/sendmail -t -f "suporte@$MH_DOMINIO"
+    for i in $(seq 1 40); do
+        if grep -rqs "$TOKEN" "/home/$NOME/Maildir/new" "/home/$NOME/Maildir/cur"; then
+            echo "entregue: $TOKEN"
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "não chegou em 20 s: $TOKEN (veja /var/log/mail.log)"
+    return 1
+}
+t_imap() {
+    local r
+    r=$(curl -sS --max-time 15 -u "$NOME:$SENHA" "imap://127.0.0.1/INBOX?SUBJECT%20${TOKEN:-inexistente}")
+    echo "$r"
+    [[ $r == *"SEARCH "[0-9]* ]]
+}
+t_pop3()      { curl -sS --max-time 15 -u "$NOME:$SENHA" "pop3://127.0.0.1/"; }
+t_wordpress() { [[ -n $("$MYSQL_BIN" -N -e "SELECT option_value FROM \`$NOME\`.wp_options WHERE option_name = 'siteurl'" 2>/dev/null) ]]; }
+
+cmd_testar() {
+    carregar_cliente "${1:-}"
+    titulo "Testando o cliente '$NOME' ($DOMINIO)"
+    checar "DNS: $DOMINIO → $MH_IP (registro A no BIND9)"                 t_dns_a
+    checar "DNS: MX de $DOMINIO → mail.$DOMINIO"                           t_dns_mx
+    checar "Web: http:// redireciona para https:// (301)"                  t_redir
+    checar "Web: HTTPS responde com certificado válido pela CA"            t_https
+    checar "PHP: processo roda como o usuário '$NOME' (pool exclusivo)"    t_php_usuario
+    checar "PHP: open_basedir bloqueia leitura de /etc/passwd"             t_php_isolado
+    checar "Banco: '$NOME' entra no próprio banco"                         t_db_login
+    checar "Banco: '$NOME' NÃO acessa o banco 'mysql' (isolamento)"        t_db_isolado
+    checar "SFTP: chroot em /home/$NOME e apenas internal-sftp"            t_sftp
+    checar "E-mail: mensagem para contato@$DOMINIO entregue na Maildir"    t_email_entrega
+    checar "E-mail: login IMAP (Dovecot) e busca da mensagem"              t_imap
+    checar "E-mail: login POP3 (Dovecot)"                                  t_pop3
+    if [[ $WORDPRESS == 1 ]]; then
+        checar "WordPress: instalado (siteurl gravado no banco)"           t_wordpress
+    fi
+    linha
+    if [[ $FALHAS == 0 ]]; then
+        printf '  %s%s de %s testes OK%s\n' "$VERDE$NEGRITO" "$TOTAL" "$TOTAL" "$RESET"
+    else
+        printf '  %s%s de %s testes falharam%s — detalhes em %s\n' "$VERMELHO$NEGRITO" "$FALHAS" "$TOTAL" "$RESET" "$MH_LOG"
+        exit 1
+    fi
+}
+
+# lê a caixa de entrada do cliente pelo IMAP (como um programa de e-mail faria)
+cmd_emails() {
+    carregar_cliente "${1:-}"
+    local ids id msg url="imap://127.0.0.1/INBOX"
+    if [[ -n ${2:-} ]]; then
+        titulo "Mensagem $2 de contato@$DOMINIO (lida via IMAP)"
+        curl -sS --max-time 15 -u "$NOME:$SENHA" "$url/;UID=$2" | tr -d '\r' || true
+        return 0
+    fi
+    titulo "Caixa de entrada de contato@$DOMINIO (lida via IMAP no Dovecot)"
+    ids=$(curl -sS --max-time 15 -u "$NOME:$SENHA" "$url?ALL" | tr -d '\r' | sed -n 's/^\* SEARCH//p' || true)
+    if [[ -z ${ids// /} ]]; then echo "  (caixa vazia ou login IMAP recusado — veja: sudo mh testar $NOME)"; return 0; fi
+    for id in $ids; do
+        msg=$(curl -sS --max-time 15 -u "$NOME:$SENHA" "$url/;UID=$id" | tr -d '\r' | sed -n '1,/^$/p' || true)
+        printf '  %s#%s%s  %s\n' "$NEGRITO" "$id" "$RESET" "$(sed -n 's/^Subject: //p' <<<"$msg" | head -n 1)"
+        printf '      de: %s   em: %s\n' "$(sed -n 's/^From: //p' <<<"$msg" | head -n 1)" "$(sed -n 's/^Date: //p' <<<"$msg" | head -n 1)"
+    done
+    echo
+    echo "  Ler uma mensagem inteira:  sudo mh emails $NOME <número>"
+}
+
+cmd_backup() {
+    local f n=0
+    if [[ -n ${1:-} ]]; then
+        carregar_cliente "$1"
+        fazer_backup "$NOME"
+        return 0
+    fi
+    for f in "$CLI_DIR"/*.conf; do
+        [[ -e $f ]] || continue
+        fazer_backup "$(basename "$f" .conf)"
+        n=$((n + 1))
+    done
+    if [[ $n == 0 ]]; then aviso "Nenhum cliente para copiar."; fi
+}
+
+cmd_ajuda() {
+    cat <<EOF
+
+${NEGRITO}Mini Hostinger — comando mh${RESET}   (use sempre com sudo)
+
+  ${NEGRITO}sudo mh criar${RESET} <nome> <dominio> [--wordpress]   cria um cliente completo
+  ${NEGRITO}sudo mh listar${RESET}                                  clientes, uso de disco, banco e e-mails
+  ${NEGRITO}sudo mh info${RESET} <nome>                             acessos e senhas do cliente
+  ${NEGRITO}sudo mh testar${RESET} <nome>                           testa DNS, HTTPS, PHP, banco, SFTP e e-mail
+  ${NEGRITO}sudo mh emails${RESET} <nome> [número]                  lê a caixa de entrada do cliente via IMAP
+  ${NEGRITO}sudo mh status${RESET}                                  serviços e portas do servidor
+  ${NEGRITO}sudo mh backup${RESET} [nome]                           backup (arquivos + banco) em $BACKUP_DIR
+  ${NEGRITO}sudo mh remover${RESET} <nome> [--sim]                  remove o cliente (faz backup antes)
+
+  Exemplo:  sudo mh criar padaria padaria.test --wordpress
+
+EOF
+}
+
+# ============================================================================= principal
+case "${1:-ajuda}" in
+    criar)          shift; cmd_criar "$@" ;;
+    remover)        shift; cmd_remover "$@" ;;
+    listar|lista)   cmd_listar ;;
+    info)           shift; mostrar_resumo "${1:-}" ;;
+    testar|teste)   shift; cmd_testar "${1:-}" ;;
+    emails|email)   shift; cmd_emails "${1:-}" "${2:-}" ;;
+    status)         cmd_status ;;
+    backup)         shift; cmd_backup "${1:-}" ;;
+    _certificado)   shift; emitir_certificado "$@" ;;
+    _zona)          shift; criar_zona "$@" ;;
+    _lista)         atualizar_lista_publica ;;
+    ajuda|help|-h|--help) cmd_ajuda ;;
+    *)              erro "Comando desconhecido: $1"; cmd_ajuda; exit 1 ;;
+esac
